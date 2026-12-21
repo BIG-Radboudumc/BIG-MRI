@@ -1,8 +1,21 @@
 """Create the label table of the baseline from the BIG-MRI clinical table.
 
 The clinical table has one row per lesion. This script writes one row per
-exam, with the 2-year and 5-year labels, the time to cancer, the follow-up
-time, and the data split.
+patient: her baseline exam, with the 2-year and 5-year labels, the time to
+cancer, the follow-up time, and the data split.
+
+- Baseline: the first exam of the patient with cancer_present = 0. An exam
+  with cancer present cannot be the baseline, so a patient whose first exam
+  shows cancer gets her next cancer-free exam. Patients with a previous
+  breast cancer are kept if they are cancer-free at the baseline.
+- Cancer: the first recorded breast cancer after the baseline, that is the
+  earlier of a Cancer Detection Date after the baseline date and the date of
+  a later exam with cancer present. A recurrence and a new primary cancer
+  both count.
+- Labels: 1 if the cancer is at most 2 (or 5) years after the baseline, the
+  boundary included; otherwise 0. A patient without a recorded cancer after
+  the baseline is negative at both horizons, whatever her follow-up (an
+  assumption of the dataset).
 """
 
 import argparse
@@ -13,13 +26,14 @@ from sklearn.model_selection import StratifiedKFold, train_test_split
 
 
 DAYS_PER_YEAR = 365.25
-FOLLOWUP_AFTER_LAST_EXAM = 1.0  # Years of follow-up assumed after the last exam
+HORIZONS = {"label_2y": 2, "label_5y": 5}  # Label column and horizon in years
 TEST_FRACTION = 0.2  # Fraction of the patients in the independent test set
 FOLDS = 4  # Cross-validation folds for the remaining patients
 
 
-def read_exams(clinical_path):
-    """Read the clinical table and return one row per exam."""
+def read_clinical(clinical_path):
+    """Read the clinical table. Return one row per exam, sorted by patient and
+    date, and the diagnosis dates of every patient."""
     clinical = pd.read_excel(clinical_path)
     clinical["exam_date"] = pd.to_datetime(clinical["exam_date"], format="%Y-%m-%d")
     # A missing diagnosis date is written as "not provided" and becomes empty.
@@ -36,47 +50,63 @@ def read_exams(clinical_path):
         )
         .reset_index()
         .rename(columns={"exam_folder": "exam_id"})
+        .sort_values(["patient_id", "exam_date"])
+        .reset_index(drop=True)
     )
-
-    # Each patient has at most one diagnosis date.
-    cancer_date = clinical.groupby("release_id")["cancer_date"].min()
-    exams["cancer_date"] = exams["patient_id"].map(cancer_date)
-    return exams
-
-
-def add_labels(exams):
-    """Add the time to cancer, the follow-up time and the two labels."""
-    days_to_diagnosis = (exams["cancer_date"] - exams["exam_date"]).dt.days
-
-    # Time from the exam to cancer, in years. Empty if there is no cancer.
-    #   - Cancer is present on the exam: 0.
-    #   - Cancer is diagnosed after the exam: time to the diagnosis.
-    #   - Otherwise (no diagnosis, or a diagnosis before the exam): no cancer.
-    years_to_cancer = (days_to_diagnosis / DAYS_PER_YEAR).where(days_to_diagnosis > 0)
-    years_to_cancer = years_to_cancer.mask(exams["cancer_present"] == 1, 0.0)
-
-    # An exam without cancer has an empty time, which compares as False.
-    exams["label_2y"] = (years_to_cancer < 2).astype(int)
-    exams["label_5y"] = (years_to_cancer < 5).astype(int)
-    exams["years_to_cancer"] = years_to_cancer.round(3)
-
-    # Follow-up: until one year after the last exam of the patient.
-    last_exam = exams.groupby("patient_id")["exam_date"].transform("max")
-    days_to_last_exam = (last_exam - exams["exam_date"]).dt.days
-    exams["years_to_last_followup"] = (
-        days_to_last_exam / DAYS_PER_YEAR + FOLLOWUP_AFTER_LAST_EXAM
-    ).round(3)
-    return exams
+    diagnosis_dates = (
+        clinical.dropna(subset=["cancer_date"])
+        .groupby("release_id")["cancer_date"]
+        .apply(lambda dates: sorted(set(dates)))
+        .to_dict()
+    )
+    return exams, diagnosis_dates
 
 
-def add_split(exams, seed):
+def baseline_labels(exams, diagnosis_dates):
+    """Return one row per patient with a baseline exam, and the patients
+    without one (every exam has cancer present)."""
+    rows, no_baseline = [], []
+    for patient, patient_exams in exams.groupby("patient_id"):
+        cancer_free = patient_exams[patient_exams["cancer_present"] == 0]
+        if cancer_free.empty:
+            no_baseline.append(patient)
+            continue
+        baseline = cancer_free.iloc[0]
+        baseline_date = baseline["exam_date"]
+
+        # First recorded cancer after the baseline: a diagnosis date after the
+        # baseline date, or a later exam with cancer present.
+        later = patient_exams["exam_date"] > baseline_date
+        cancer_dates = [
+            date for date in diagnosis_dates.get(patient, []) if date > baseline_date
+        ]
+        cancer_dates += list(
+            patient_exams.loc[later & (patient_exams["cancer_present"] == 1), "exam_date"]
+        )
+        days_to_cancer = (min(cancer_dates) - baseline_date).days if cancer_dates else None
+        days_to_last_exam = (patient_exams["exam_date"].max() - baseline_date).days
+
+        row = {"patient_id": patient, "exam_id": baseline["exam_id"]}
+        for column, years in HORIZONS.items():
+            row[column] = int(
+                days_to_cancer is not None and days_to_cancer <= years * DAYS_PER_YEAR
+            )
+        # Time from the baseline to cancer, in years. Empty if there is no cancer.
+        row["years_to_cancer"] = (
+            round(days_to_cancer / DAYS_PER_YEAR, 3) if days_to_cancer is not None else None
+        )
+        # Time from the baseline to the last exam of the patient, in years.
+        row["years_to_last_followup"] = round(days_to_last_exam / DAYS_PER_YEAR, 3)
+        rows.append(row)
+    return pd.DataFrame(rows), no_baseline
+
+
+def add_split(labels, seed):
     """Assign every patient to the test set or to a cross-validation fold."""
-    # Split by patient, with a similar share of cancer patients in every part.
-    patients = exams.groupby("patient_id")["label_5y"].max().reset_index()
     development, test = train_test_split(
-        patients,
+        labels,
         test_size=TEST_FRACTION,
-        stratify=patients["label_5y"],
+        stratify=labels["label_5y"],
         random_state=seed,
     )
 
@@ -89,8 +119,8 @@ def add_split(exams, seed):
         for patient in development.loc[index, "patient_id"]:
             fold[patient] = str(number)
 
-    exams["fold"] = exams["patient_id"].map(fold)
-    return exams
+    labels["fold"] = labels["patient_id"].map(fold)
+    return labels
 
 
 def main():
@@ -104,7 +134,9 @@ def main():
     parser.add_argument("--seed", type=int, default=0, help="Seed of the data split")
     args = parser.parse_args()
 
-    exams = add_split(add_labels(read_exams(args.clinical)), args.seed)
+    exams, diagnosis_dates = read_clinical(args.clinical)
+    labels, no_baseline = baseline_labels(exams, diagnosis_dates)
+    labels = add_split(labels, args.seed)
     columns = [
         "patient_id",
         "exam_id",
@@ -115,12 +147,16 @@ def main():
         "fold",
     ]
     args.output.parent.mkdir(parents=True, exist_ok=True)
-    exams[columns].to_csv(args.output, index=False)
+    labels[columns].to_csv(args.output, index=False)
 
-    print(f"Wrote {len(exams)} exams of {exams['patient_id'].nunique()} patients.")
-    summary = exams.groupby("fold").agg(
-        patients=("patient_id", "nunique"),
-        exams=("exam_id", "size"),
+    print(f"Wrote the baseline exams of {len(labels)} patients.")
+    if no_baseline:
+        print(
+            f"Skipped {len(no_baseline)} patient(s) without an exam with "
+            f"cancer_present = 0: {', '.join(no_baseline)}"
+        )
+    summary = labels.groupby("fold").agg(
+        patients=("patient_id", "size"),
         positive_2y=("label_2y", "sum"),
         positive_5y=("label_5y", "sum"),
     )
