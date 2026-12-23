@@ -7,4 +7,3 @@ huggingface_hub
 pandas
 openpyxl
 scikit-learn
-lifelines
