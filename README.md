@@ -73,11 +73,11 @@ Submitted algorithms will predict two absolute risk estimates per case:
 - 2-year incident breast cancer risk
 - 5-year incident breast cancer risk
 
-Planned evaluation metrics include:
+Evaluation metrics:
 
-- Time-dependent AUC at the 2-year horizon
-- Time-dependent AUC at the 5-year horizon
-- Harrell’s C-index over full follow-up
+- AUC at the 2-year horizon
+- AUC at the 5-year horizon
+- The challenge score is the mean of the two AUCs
 
 Calibration metrics may also be reported to support clinical interpretation, but they are not necessarily ranking metrics. The final ranking procedure, statistical reporting details, and evaluation scripts will be released with the official evaluation specification.
 
