@@ -53,7 +53,7 @@ python preprocessing/preprocess_images_v2.py --input-root /path/to/BIG-MRI --out
 
 ## Label table
 
-[`create_labels.py`](create_labels.py) creates the label table of the baseline from the clinical table. The clinical table has one row per lesion; the label table has one row per exam.
+[`create_labels.py`](create_labels.py) creates the label table of the baseline from the clinical table. The clinical table has one row per lesion; the label table has one row per patient: her baseline exam.
 
 ```bash
 python preprocessing/create_labels.py --clinical /path/to/clinical.xlsx --output /path/to/labels.csv
@@ -63,15 +63,16 @@ python preprocessing/create_labels.py --clinical /path/to/clinical.xlsx --output
 | --- | --- |
 | `patient_id` | Patient identifier (`release_id` in the clinical table). |
 | `exam_id` | Exam folder (`exam_folder` in the clinical table), for example `BIGMRI_0001/20200101`. |
-| `label_2y` | 1 if breast cancer within 2 years after the exam, otherwise 0. |
-| `label_5y` | 1 if breast cancer within 5 years after the exam, otherwise 0. |
-| `years_to_cancer` | Time from the exam to breast cancer in years. Empty if there is no cancer. |
-| `years_to_last_followup` | Follow-up time after the exam in years. |
+| `label_2y` | 1 if breast cancer within 2 years after the baseline exam, otherwise 0. |
+| `label_5y` | 1 if breast cancer within 5 years after the baseline exam, otherwise 0. |
+| `years_to_cancer` | Time from the baseline exam to breast cancer in years. Empty if there is no recorded cancer. |
+| `years_to_last_followup` | Time from the baseline exam to the last exam of the patient in years. Not used for the labels. |
 | `fold` | `test` for the independent test set, or the cross-validation fold `0` to `3`. |
 
 How the columns are defined:
 
-- **Time to cancer.** If `cancer_present` is 1, the time is 0. Otherwise, if the cancer detection date is after the exam date, the time is the interval between the two dates. In all other cases (no detection date, or a detection date before the exam) the exam has no cancer and the time is empty. No exam is excluded.
-- **Labels.** `label_2y` is 1 if the time to cancer is less than 2 years, and `label_5y` is 1 if it is less than 5 years. All other exams are labeled 0, regardless of their follow-up time.
-- **Follow-up.** The follow-up of a patient is assumed to end one year after the last exam of that patient. The follow-up time of an exam is the interval from the exam to that date.
+- **Baseline exam.** The first exam of the patient with `cancer_present` = 0 (for an exam with several rows, the highest value). An exam with cancer present cannot be the baseline, so a patient whose first exam shows cancer gets her next cancer-free exam. Patients with a previous breast cancer are kept if they are cancer-free at the baseline. Patients without any exam with `cancer_present` = 0 have no baseline and are left out; the script lists them.
+- **Time to cancer.** The time from the baseline date to the first recorded breast cancer after it: the earlier of a `Cancer Detection Date` after the baseline date and the date of a later exam with `cancer_present` = 1. A recurrence and a new primary cancer both count; they are not told apart. Diagnosis dates before the baseline (a previous cancer) are not used.
+- **Labels.** `label_2y` is 1 if the time to cancer is at most 2 years, and `label_5y` is 1 if it is at most 5 years (1 year = 365.25 days; the boundary itself counts). All other patients are labeled 0. A patient without a recorded cancer after the baseline is negative at both horizons, whatever her follow-up: this is an assumption of the dataset.
+- **Follow-up.** No follow-up is assumed after the last exam. `years_to_last_followup` is given for information only.
 - **Data split.** 20% of the patients form the independent test set. The other patients are divided into 4 cross-validation folds. The split is made by patient, so all exams of a patient are in the same part, and every part has a similar share of patients with cancer. The split is fixed by `--seed` (default 0).
